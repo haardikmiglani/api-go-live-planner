@@ -1,0 +1,23 @@
+{
+  "name": "api-go-live-planner",
+  "version": "1.0.0",
+  "description": "Find what a partner's API documentation leaves out before you go live. Get the questions to send, a test checklist and a dated go-live plan from an OpenAPI file or plain docs. Offline.",
+  "keywords": ["api-integration", "go-live", "launch-checklist", "uat", "test-checklist", "openapi", "api-documentation", "program-management", "partner-integration", "payment-integration", "runbook", "mcp"],
+  "homepage": "https://www.haardik.in/tools/api-go-live-planner",
+  "repository": { "type": "git", "url": "git+https://github.com/haardikmiglani/api-go-live-planner.git" },
+  "bugs": "https://github.com/haardikmiglani/api-go-live-planner/issues",
+  "author": "Haardik Miglani <contact@haardik.in> (https://www.haardik.in)",
+  "license": "MIT",
+  "type": "module",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "bin": { "api-go-live-planner": "dist/cli.js" },
+  "files": ["dist", "SKILL.md", "examples", "docs"],
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "docs": "node scripts/docs.mjs",
+    "test": "node --test tests/*.test.ts"
+  },
+  "devDependencies": { "@types/node": "^22.0.0", "typescript": "^5.9.0" }
+}
