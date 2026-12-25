@@ -89,6 +89,8 @@ Tell it what you already know with `--answers answers.json`:
 }
 ```
 
+Answers belong to one partner. Put them in `{ "partner": "Example Pay", "answers": { ... } }`, and the file is refused for any other `--partner`. In the browser this happens by itself: when you change the partner, the kind of API or the lines about a topic, the earlier answers are kept but not used until you confirm them again.
+
 The exit code is 0 when every must-have is answered, so a release job can wait for it.
 
 ## Use it from Claude, ChatGPT, Cursor or VS Code

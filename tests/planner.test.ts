@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { addWorkdays, isDate, workdaysBetween } from '../src/dates.ts'
-import { checklistCsv, GROUPS, KINDS, partnerEmail, planMarkdown, review, scanDocs, TOPICS, topicsFor, type Kind } from '../src/index.ts'
+import { basisFor, checklistCsv, GROUPS, KINDS, partnerEmail, planMarkdown, review, scanDocs, TOPICS, topicsFor, type Kind } from '../src/index.ts'
 
 const docs = readFileSync(new URL('../examples/partner-docs.md', import.meta.url), 'utf8')
 const status = (input: object, id: string) => review(input).findings.find(finding => finding.topic.id === id)?.status
@@ -51,7 +53,7 @@ test('answers win over the scan', () => {
   assert.equal(review({ kind: 'payments', answers: allClear('payments') }).readiness, 'ready')
   assert.equal(review({ kind: 'payments', answers: { ...allClear('payments'), refunds: 'mentioned' } }).readiness, 'ask_first')
   assert.equal(review({ kind: 'payments', answers: { ...allClear('payments'), versions: 'missing' } }).readiness, 'ready', 'a nice-to-have does not block')
-  assert.match(review({ answers: { sandbox: 'clear' } }).warnings.join(), /without a note or a source/)
+  assert.match(review({ answers: { sandbox: 'clear' } }).warnings.join(), /1 clear answer has no note or source: /)
 })
 
 test('OpenAPI files are read by structure', () => {
@@ -104,7 +106,7 @@ test('the email asks only what is open', () => {
   assert.ok(!email.includes('Repeated requests'))
   assert.ok(email.indexOf('Callback signature') < email.indexOf('Your documentation mentions these'))
   assert.match(email, /by Fri, 8 January 2027/)
-  assert.match(partnerEmail(review({ kind: 'general', answers: allClear('general') })), /answers all of our questions/)
+  assert.match(partnerEmail(review({ kind: 'general', answers: allClear('general') })), /We have the answers that we need/)
 })
 
 test('exports cannot be broken by what is typed in', () => {
@@ -141,4 +143,51 @@ test('command line', () => {
   assert.equal(run('missing.md').status, 2)
   assert.equal(run('examples/partner-docs.md', '--kind', 'x').status, 2)
   assert.equal(JSON.parse(run('examples/partner-docs.md', '--json').stdout).counts.clear, 0)
+})
+
+test('an answer is never used for another partner, kind or documentation', () => {
+  const first = { partner: 'Example Pay', kind: 'payments', docs }
+  const confirm = (input: typeof first) => Object.fromEntries(review(input).findings.map(finding => [finding.topic.id, { status: 'clear', source: 'Email, 12 January', confirmed_for: basisFor(input, finding.evidence) }]))
+  const answers = confirm(first)
+  const same = review({ ...first, answers })
+  assert.deepEqual([same.readiness, same.outdated], ['ready', 0])
+  assert.equal(review({ ...first, partner: ' example  PAY ', answers }).readiness, 'ready', 'the spelling of the name does not matter')
+
+  for (const [because, input] of [['partner', { ...first, partner: 'Other Bank' }], ['partner', { ...first, partner: 'Other Bank', docs: 'Nothing here.' }], ['partner', { ...first, partner: '' }], ['kind', { ...first, kind: 'payouts' }]] as const) {
+    const report = review({ ...input, answers })
+    assert.equal(report.readiness, 'not_ready')
+    assert.equal(report.counts.clear, 0)
+    assert.ok(report.findings.filter(finding => finding.outdated).every(finding => finding.outdated!.because === because))
+    // Every output has to agree, not only the page.
+    assert.match(partnerEmail(report), /still have some questions/)
+    assert.doesNotMatch(partnerEmail(report), /ready for joint testing/)
+    assert.match(planMarkdown(report), /Not ready: must-have answers are missing/)
+    assert.match(planMarkdown(report), /earlier answers are not used/)
+    assert.doesNotMatch(checklistCsv(report), /"Clear"/)
+  }
+
+  // New documentation from the same partner: only the topics whose lines changed need a second look.
+  const longer = review({ ...first, docs: `${docs}\n\nAbout our company\nWe are based in Pune.`, answers })
+  assert.deepEqual([longer.readiness, longer.outdated], ['ready', 0])
+  const refunds = review({ ...first, docs: `${docs}\nRefunds: a refund now takes 15 days.`, answers })
+  assert.deepEqual(refunds.findings.filter(finding => finding.outdated).map(finding => [finding.topic.id, finding.outdated!.because]), [['refunds', 'evidence']])
+  assert.equal(refunds.readiness, 'ask_first')
+
+  // Without a name, other documentation could be another partner's.
+  const unnamed = { ...first, partner: '' }
+  assert.equal(review({ ...unnamed, answers: confirm(unnamed) }).readiness, 'ready')
+  assert.equal(review({ ...first, answers: confirm(unnamed) }).readiness, 'ready', 'adding the name later is fine')
+  assert.equal(review({ ...unnamed, docs: `${docs}\nMore.`, answers: confirm(unnamed) }).counts.clear, 0)
+  assert.match(review({ answers: { sandbox: { status: 'clear', confirmed_for: { partner: 'x' } } } }).errors.join(), /must hold partner, kind and evidence/)
+})
+
+test('the command refuses the answers of another partner', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'planner-')), 'answers.json')
+  writeFileSync(file, JSON.stringify({ partner: 'Example Pay', answers: { sandbox: { status: 'clear', source: 'Email' } } }))
+  const run = (...args: string[]) => spawnSync(process.execPath, [new URL('../src/cli.ts', import.meta.url).pathname, '--answers', file, ...args], { encoding: 'utf8' })
+  assert.match(run('--partner', 'example pay').stdout, /✓ must {3}Sandbox/)
+  const other = run('--partner', 'Other Bank')
+  assert.equal(other.status, 2)
+  assert.match(other.stderr, /has the answers of "Example Pay", but this review is for "Other Bank"/)
+  assert.equal(run().status, 2)
 })

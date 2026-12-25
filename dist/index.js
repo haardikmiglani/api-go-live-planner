@@ -112,6 +112,41 @@ function schedule(start, goLive, holidays, warnings) {
     return list;
 }
 // ---------------------------------------------------------------- the report
+/** A short fingerprint. It only has to notice a change, not to resist an attack. */
+function fingerprint(text) {
+    let [a, b] = [0xdeadbeef, 0x41c6ce57];
+    for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        a = Math.imul(a ^ code, 2654435761);
+        b = Math.imul(b ^ code, 1597334677);
+    }
+    return (a >>> 0).toString(36) + (b >>> 0).toString(36) + text.length.toString(36);
+}
+/** The whole documentation is compared for every topic, so its fingerprint is kept until the text changes. */
+let last = { docs: '', print: '' };
+function docsPrint(docs) {
+    if (!last.print || last.docs !== docs)
+        last = { docs, print: fingerprint(words(docs)) };
+    return last.print;
+}
+const words = (text) => text.toLowerCase().replace(/\s+/g, ' ').trim();
+const nameKey = (partner) => oneLine(partner, 80).toLowerCase();
+/**
+ * Store this with an answer, so that it is never used for another partner, another kind of API or other documentation.
+ * An answer survives a change elsewhere in the documentation. It does not survive a change in the lines about its topic.
+ * Without a partner name, any change of the documentation counts, because it could be another partner's.
+ */
+export function basisFor(input, evidence) {
+    const partner = nameKey(input.partner);
+    return { partner, kind: String(input.kind ?? 'general'), evidence: partner ? fingerprint(evidence.map(words).join('\n')) : docsPrint(String(input.docs ?? '')) };
+}
+function changed(then, input, evidence) {
+    const now = basisFor(input, evidence);
+    // Adding the name later, to the same documentation, changes nothing.
+    if (!then.partner)
+        return then.kind !== now.kind ? 'kind' : then.evidence !== basisFor({ ...input, partner: '' }, evidence).evidence ? 'evidence' : undefined;
+    return then.partner !== now.partner ? 'partner' : then.kind !== now.kind ? 'kind' : then.evidence !== now.evidence ? 'evidence' : undefined;
+}
 export function review(input) {
     const errors = [];
     const warnings = [];
@@ -144,9 +179,12 @@ export function review(input) {
                 continue;
             }
             const source = oneLine(value.source, 500);
-            if (value.status === 'clear' && !oneLine(value.note, 1000) && !source)
-                warnings.push(`“${TOPICS.find(topic => topic.id === id).title}” is marked as clear without a note or a source.`);
-            answers.set(id, { status: value.status, note: oneLine(value.note, 1000), source });
+            const basis = value.confirmed_for;
+            if (basis !== undefined && !(isRecord(basis) && ['partner', 'kind', 'evidence'].every(name => typeof basis[name] === 'string'))) {
+                errors.push(`"answers.${id}.confirmed_for" must hold partner, kind and evidence.`);
+                continue;
+            }
+            answers.set(id, { status: value.status, note: oneLine(value.note, 1000), source, ...(basis ? { confirmed_for: basis } : {}) });
         }
     const holidays = new Set();
     if (raw.holidays !== undefined) {
@@ -182,20 +220,29 @@ export function review(input) {
     if (!docs && !answers.size)
         warnings.push('There is no documentation and there are no answers, so every topic counts as missing.');
     const findings = topics.map(topic => {
-        const answer = answers.get(topic.id);
+        const given = answers.get(topic.id);
         const evidence = scan?.evidence.get(topic.id) ?? [];
-        return { topic, status: answer?.status ?? (evidence.length ? 'mentioned' : 'missing'), note: answer?.note ?? '', source: answer?.source ?? '', evidence };
+        const because = given?.confirmed_for && changed(given.confirmed_for, { partner: raw.partner, kind, docs }, evidence);
+        const answer = because ? undefined : given;
+        return { ...(given && because ? { outdated: { answer: given, because } } : {}), topic, status: answer?.status ?? (evidence.length ? 'mentioned' : 'missing'), note: answer?.note ?? '', source: answer?.source ?? '', evidence };
     });
+    const outdated = findings.filter(finding => finding.outdated);
+    if (outdated.length)
+        warnings.push(`${outdated.length} earlier ${outdated.length === 1 ? 'answer is' : 'answers are'} not used, because the partner, the kind of API or the documentation changed. Confirm ${outdated.length === 1 ? 'it' : 'them'} again: ${titles(outdated)}.`);
+    const unsourced = findings.filter(finding => finding.status === 'clear' && !finding.note && !finding.source);
+    if (unsourced.length)
+        warnings.push(`${unsourced.length} clear ${unsourced.length === 1 ? 'answer has' : 'answers have'} no note or source: ${titles(unsourced)}. Write down where each answer comes from.`);
     const counts = Object.fromEntries(STATUSES.map(status => [status, findings.filter(finding => finding.status === status).length]));
     const open = findings.filter(finding => finding.topic.level === 'must' && (finding.status === 'missing' || finding.status === 'mentioned'));
     return {
         valid: !errors.length, errors, warnings,
         partner: oneLine(raw.partner, 80) || 'the partner', kind: Object.hasOwn(KINDS, kind) ? kind : 'general', owner: oneLine(raw.owner, 80),
-        format: scan?.format ?? 'none', endpoints: scan?.endpoints ?? 0, findings, counts,
+        format: scan?.format ?? 'none', endpoints: scan?.endpoints ?? 0, findings, counts, outdated: outdated.length,
         readiness: open.some(finding => finding.status === 'missing') ? 'not_ready' : open.length ? 'ask_first' : 'ready',
         milestones, go_live: goLive,
     };
 }
+const titles = (findings) => findings.slice(0, 5).map(finding => finding.topic.title).join(', ') + (findings.length > 5 ? ` and ${findings.length - 5} more` : '');
 /** The calendar day after a date, for spotting a launch on the evening before a holiday. */
 function addWorkdaysPlain(date) { return new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10); }
 // ---------------------------------------------------------------- things to send and to keep
@@ -208,7 +255,7 @@ export function partnerEmail(report) {
     const pick = (level, status) => open.filter(finding => finding.topic.level === level && (!status || finding.status === status));
     const [missing, mentioned, should] = [pick('must', 'missing'), pick('must', 'mentioned'), pick('should')];
     if (!open.length)
-        return `Subject: Integration with ${report.partner}: ready for joint testing\n\nHello,\n\nYour documentation answers all of our questions, thank you. When can we start joint testing?\n\nRegards,\n${report.owner || '[Your name]'}\n`;
+        return `Subject: Integration with ${report.partner}: ready for joint testing\n\nHello,\n\nWe have the answers that we need, thank you. When can we start joint testing?\n\nRegards,\n${report.owner || '[Your name]'}\n`;
     let number = 0;
     const list = (findings) => findings.map(finding => `${number += 1}. ${finding.topic.title}: ${finding.topic.question}`).join('\n');
     const until = report.milestones[1]?.date;
@@ -234,8 +281,8 @@ export function planMarkdown(report) {
         `**${READINESS[report.readiness]}.** ${report.counts.clear} clear, ${report.counts.mentioned} to confirm, ${report.counts.missing} missing.`,
         ...(report.warnings.length ? [report.warnings.map(warning => `> ${cell(warning)}`).join('\n>\n')] : []),
         ...(report.milestones.length ? ['## Dates', 'A proposal in working days. Agree every date with the partner.', [row('Date', 'Step', 'Done when'), '| --- | --- | --- |', ...report.milestones.map(step => row(longDate(step.date), step.title, step.detail))].join('\n')] : []),
-        '## What the documentation answers',
-        [row('Topic', 'Needed', 'Status', 'Note or evidence'), '| --- | --- | --- | --- |', ...GROUPS.flatMap(group => report.findings.filter(finding => finding.topic.group === group).map(finding => row(`${group}: ${finding.topic.title}`, finding.topic.level === 'must' ? 'Must' : 'Should', LABEL[finding.status], [finding.note || finding.evidence[0] || finding.topic.why, finding.source].filter(Boolean).join(' '))))].join('\n'),
+        '## What we know',
+        [row('Topic', 'Needed', 'Status', 'Note or evidence'), '| --- | --- | --- | --- |', ...GROUPS.flatMap(group => report.findings.filter(finding => finding.topic.group === group).map(finding => row(`${group}: ${finding.topic.title}`, finding.topic.level === 'must' ? 'Must' : 'Should', LABEL[finding.status], [finding.note || finding.evidence[0] || finding.topic.why, finding.source ? `Source: ${finding.source}` : finding.status === 'clear' && !finding.note ? 'No source noted.' : ''].filter(Boolean).join(' '))))].join('\n'),
         '## Test checklist',
         needed.flatMap(finding => finding.topic.tests.map(item => `- [ ] **${finding.topic.title}.** ${item.do} *Expected:* ${item.expect}`)).join('\n'),
         '## Launch day',
@@ -249,6 +296,6 @@ export function planMarkdown(report) {
 export function checklistCsv(report) {
     // A cell that starts with one of these runs as a formula in Excel and Google Sheets.
     const safe = (text) => `"${(/^[=+\-@\t\r]/.test(text) ? `'${text}` : text).replaceAll('"', '""')}"`;
-    const rows = report.findings.filter(finding => finding.status !== 'not_needed').flatMap(finding => finding.topic.tests.map(item => [finding.topic.group, finding.topic.title, finding.topic.level === 'must' ? 'Must' : 'Should', item.do, item.expect, LABEL[finding.status], finding.note, '', '', '']));
+    const rows = report.findings.filter(finding => finding.status !== 'not_needed').flatMap(finding => finding.topic.tests.map(item => [finding.topic.group, finding.topic.title, finding.topic.level === 'must' ? 'Must' : 'Should', item.do, item.expect, LABEL[finding.status], [finding.note, finding.source].filter(Boolean).join(' '), '', '', '']));
     return '\ufeff' + [['Area', 'Topic', 'Needed', 'Test', 'Expected result', 'Documentation', 'Note', 'Result', 'Tested by', 'Date'], ...rows].map(row => row.map(safe).join(',')).join('\r\n') + '\r\n';
 }

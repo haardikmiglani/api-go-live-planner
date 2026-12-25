@@ -15,7 +15,7 @@ Run the commands from the folder of this skill. They need Node.js 18 or newer, a
    node dist/cli.js docs.md --partner "Example Pay" --kind payments --json
    ```
 
-3. Read the evidence for each topic that is `mentioned`. Mark it `clear` in an answers file only when the documentation really answers the question, and quote the line in `source`.
+3. Read the evidence for each topic that is `mentioned`. Mark it `clear` in an answers file only when the documentation really answers the question, and quote the line in `source`. Start a new answers file for every partner, as `{ "partner": "Example Pay", "answers": { ... } }`. When the documentation changes, check the evidence of each answer again.
 4. Run it again with `--answers answers.json` and write what the user needs:
 
    ```sh
